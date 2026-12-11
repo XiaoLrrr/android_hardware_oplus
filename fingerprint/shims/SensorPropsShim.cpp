@@ -5,7 +5,11 @@
 
 #define LOG_TAG "OPlusSensorPropsShim"
 
+#include <aidl/android/hardware/biometrics/fingerprint/AcquiredInfo.h>
+#include <aidl/android/hardware/biometrics/fingerprint/Error.h>
+#include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
 #include <aidl/android/hardware/biometrics/fingerprint/SensorProps.h>
+#include <aidl/android/hardware/keymaster/HardwareAuthToken.h>
 
 #include <android-base/file.h>
 #include <android-base/logging.h>
@@ -23,11 +27,121 @@ using android::base::Split;
 using android::base::Tokenize;
 using android::base::Trim;
 
+using aidl::android::hardware::biometrics::fingerprint::AcquiredInfo;
+using aidl::android::hardware::biometrics::fingerprint::Error;
 using aidl::android::hardware::biometrics::fingerprint::FingerprintSensorType;
+using aidl::android::hardware::biometrics::fingerprint::ISessionCallback;
 using aidl::android::hardware::biometrics::fingerprint::SensorLocation;
 using aidl::android::hardware::biometrics::fingerprint::SensorProps;
+using aidl::android::hardware::keymaster::HardwareAuthToken;
 
 namespace {
+
+// Oplus proprietary service_uff sends non-standard AcquiredInfo byte values
+// 101 (TA errno 5200: duplicate sample area) and 102 (TA errno 5201: finger
+// already enrolled) with vendorCode = 0, which AOSP AidlConversionUtils maps
+// to FINGERPRINT_ACQUIRED_UNKNOWN (8) and drops silently.
+constexpr int8_t kOplusAcquiredDuplicateArea = 101;
+constexpr int8_t kOplusAcquiredAlreadyEnrolled = 102;
+constexpr int32_t kVendorAcquiredAlreadyEnrolled = 1;
+
+class SessionCallbackShim : public ISessionCallback {
+  public:
+    explicit SessionCallbackShim(std::shared_ptr<ISessionCallback> inner)
+        : inner_(std::move(inner)) {}
+
+    ndk::ScopedAStatus onChallengeGenerated(int64_t challenge) override {
+        return inner_->onChallengeGenerated(challenge);
+    }
+
+    ndk::ScopedAStatus onChallengeRevoked(int64_t challenge) override {
+        return inner_->onChallengeRevoked(challenge);
+    }
+
+    ndk::ScopedAStatus onAcquired(AcquiredInfo info, int32_t vendorCode) override {
+        const auto raw = static_cast<int8_t>(info);
+        if (raw == kOplusAcquiredDuplicateArea) {
+            return inner_->onAcquired(AcquiredInfo::IMMOBILE, 0);
+        }
+        if (raw == kOplusAcquiredAlreadyEnrolled) {
+            return inner_->onAcquired(AcquiredInfo::VENDOR, kVendorAcquiredAlreadyEnrolled);
+        }
+        return inner_->onAcquired(info, vendorCode);
+    }
+
+    ndk::ScopedAStatus onError(Error error, int32_t vendorCode) override {
+        return inner_->onError(error, vendorCode);
+    }
+
+    ndk::ScopedAStatus onEnrollmentProgress(int32_t enrollmentId, int32_t remaining) override {
+        return inner_->onEnrollmentProgress(enrollmentId, remaining);
+    }
+
+    ndk::ScopedAStatus onAuthenticationSucceeded(int32_t enrollmentId,
+                                                 const HardwareAuthToken& hat) override {
+        return inner_->onAuthenticationSucceeded(enrollmentId, hat);
+    }
+
+    ndk::ScopedAStatus onAuthenticationFailed() override {
+        return inner_->onAuthenticationFailed();
+    }
+
+    ndk::ScopedAStatus onLockoutTimed(int64_t durationMillis) override {
+        return inner_->onLockoutTimed(durationMillis);
+    }
+
+    ndk::ScopedAStatus onLockoutPermanent() override {
+        return inner_->onLockoutPermanent();
+    }
+
+    ndk::ScopedAStatus onLockoutCleared() override {
+        return inner_->onLockoutCleared();
+    }
+
+    ndk::ScopedAStatus onInteractionDetected() override {
+        return inner_->onInteractionDetected();
+    }
+
+    ndk::ScopedAStatus onEnrollmentsEnumerated(const std::vector<int32_t>& enrollmentIds) override {
+        return inner_->onEnrollmentsEnumerated(enrollmentIds);
+    }
+
+    ndk::ScopedAStatus onEnrollmentsRemoved(const std::vector<int32_t>& enrollmentIds) override {
+        return inner_->onEnrollmentsRemoved(enrollmentIds);
+    }
+
+    ndk::ScopedAStatus onAuthenticatorIdRetrieved(int64_t authenticatorId) override {
+        return inner_->onAuthenticatorIdRetrieved(authenticatorId);
+    }
+
+    ndk::ScopedAStatus onAuthenticatorIdInvalidated(int64_t newAuthenticatorId) override {
+        return inner_->onAuthenticatorIdInvalidated(newAuthenticatorId);
+    }
+
+    ndk::ScopedAStatus onSessionClosed() override {
+        return inner_->onSessionClosed();
+    }
+
+    ndk::ScopedAStatus getInterfaceVersion(int32_t* _aidl_return) override {
+        return inner_->getInterfaceVersion(_aidl_return);
+    }
+
+    ndk::ScopedAStatus getInterfaceHash(std::string* _aidl_return) override {
+        return inner_->getInterfaceHash(_aidl_return);
+    }
+
+    ndk::SpAIBinder asBinder() override {
+        return inner_->asBinder();
+    }
+
+    bool isRemote() override {
+        return inner_->isRemote();
+    }
+
+  private:
+    std::shared_ptr<ISessionCallback> inner_;
+};
+
 std::optional<std::pair<int32_t, int32_t>> GetScreenResolution() {
     std::string value;
     if (!ReadFileToString("/sys/class/drm/card0-DSI-1/modes", &value)) {
@@ -131,4 +245,18 @@ _ZNK4aidl7android8hardware10biometrics11fingerprint11SensorProps13writeToParcelE
 
     LOG(DEBUG) << "Original props=" << thisptr->toString() << ", new props=" << props.toString();
     writeToParcel(&props, parcel);
+}
+
+extern "C" binder_status_t
+_ZN4aidl7android8hardware10biometrics11fingerprint16ISessionCallback14readFromParcelEPK7AParcelPNSt3__110shared_ptrIS4_EE(
+        const AParcel* parcel, std::shared_ptr<ISessionCallback>* instance) {
+    static auto readFromParcel = reinterpret_cast<
+            typeof(_ZN4aidl7android8hardware10biometrics11fingerprint16ISessionCallback14readFromParcelEPK7AParcelPNSt3__110shared_ptrIS4_EE)*>(
+            dlsym(RTLD_NEXT, __func__));
+
+    binder_status_t status = readFromParcel(parcel, instance);
+    if (status == STATUS_OK && instance != nullptr && *instance != nullptr) {
+        *instance = ndk::SharedRefBase::make<SessionCallbackShim>(std::move(*instance));
+    }
+    return status;
 }
